@@ -1,86 +1,74 @@
-WITH stg AS (
-
-    SELECT *
-    FROM {{ ref('stg_311_requests') }}
-
+WITH stg_311 AS (
+    SELECT * FROM {{ ref('stg_311_requests') }}
 ),
 
-complaints AS (
-
-    SELECT *
-    FROM {{ ref('dim_complaint_types') }}
-
+dim_dates AS (
+    SELECT * FROM {{ ref('dim_dates') }}
 ),
 
-locations AS (
-
-    SELECT *
-    FROM {{ ref('dim_locations') }}
-
+dim_time AS (
+    SELECT * FROM {{ ref('dim_time') }}
 ),
 
-agencies AS (
-
-    SELECT *
-    FROM {{ ref('dim_agency') }}
-
+dim_agency AS (
+    SELECT * FROM {{ ref('dim_agency') }}
 ),
 
-precincts AS (
-
-    SELECT *
-    FROM {{ ref('dim_precinct') }}
-
+dim_precinct AS (
+    SELECT * FROM {{ ref('dim_precinct') }}
 ),
 
-dates AS (
-
-    SELECT *
-    FROM {{ ref('dim_dates') }}
-
+dim_complaint_types AS (
+    SELECT * FROM {{ ref('dim_complaint_types') }}
 ),
 
-times AS (
-
-    SELECT *
-    FROM {{ ref('dim_time') }}
-
+dim_locations AS (
+    SELECT * FROM {{ ref('dim_locations') }}
 ),
 
-prepped AS (
-
+-- Derive the natural keys needed to join to dimensions
+stg_prepped AS (
     SELECT
-        s.*,
+        *,
 
         -- Standardize precinct number
         SAFE_CAST(
-            TRIM(REPLACE(s.police_precinct, 'Precinct', ''))
+            TRIM(REPLACE(police_precinct, 'Precinct', ''))
             AS INT64
         ) AS precinct_number,
 
         -- Standardize agency name
         CASE
-            WHEN TRIM(s.agency_name) =
-                 'New York City Police Department'
+            WHEN TRIM(agency_name) = 'New York City Police Department'
                 THEN 'POLICE DEPARTMENT'
-            ELSE TRIM(s.agency_name)
+            ELSE TRIM(agency_name)
         END AS standardized_agency_name
 
-    FROM stg s
-
+    FROM stg_311
 ),
 
-fact_311 AS (
+-- Build initial CTE for fact table
+fact AS (
 
     SELECT
-
-        -- Surrogate primary key
+        -- Fact's own surrogate key, from the grain
         {{ dbt_utils.generate_surrogate_key([
             's.unique_key'
         ]) }} AS complaint_fact_key,
 
-        -- Request attributes
+        -- Degenerate dimension / business identifier
         s.unique_key,
+
+        -- Foreign keys obtained from dimension tables
+        COALESCE(created_d.date_key, '-1') AS created_date_key,
+        COALESCE(closed_d.date_key, '-1') AS closed_date_key,
+        COALESCE(t.time_key, '-1') AS created_time_key,
+        COALESCE(ag.agency_key, '-1') AS agency_key,
+        COALESCE(p.precinct_key, '-1') AS precinct_key,
+        COALESCE(ct.complaint_type_key, '-1') AS complaint_type_key,
+        COALESCE(l.location_key, '-1') AS location_key,
+
+        -- Request attributes from staging
         s.channel_type,
         s.status AS request_status,
         s.vehicle_type,
@@ -95,39 +83,35 @@ fact_311 AS (
                 DAY
             )
             ELSE NULL
-        END AS days_to_close,
+        END AS days_to_close
 
-        -- Foreign keys obtained from dimension tables
-        COALESCE(c.complaint_type_key, '-1')
-            AS complaint_type_key,
+    FROM stg_prepped s
 
-        COALESCE(l.location_key, '-1')
-            AS location_key,
+    -- Left joins preserve all rows from staging
+    -- Join on the attributes that make up the dimension keys
 
-        COALESCE(a.agency_key, '-1')
-            AS agency_key,
+    LEFT JOIN dim_dates created_d
+        ON CAST(s.created_date AS DATE) = created_d.full_date
 
-        COALESCE(p.precinct_key, '-1')
-            AS precinct_key,
+    LEFT JOIN dim_dates closed_d
+        ON CAST(s.closed_date AS DATE) = closed_d.full_date
 
-        COALESCE(cd.date_key, '-1')
-            AS created_date_key,
+    LEFT JOIN dim_time t
+        ON EXTRACT(HOUR FROM s.created_date) = t.hour
 
-        COALESCE(cld.date_key, '-1')
-            AS closed_date_key,
+    LEFT JOIN dim_agency ag
+        ON s.standardized_agency_name = ag.agency_name
 
-        COALESCE(t.time_key, '-1')
-            AS created_time_key
+    LEFT JOIN dim_precinct p
+        ON s.borough = p.borough
+        AND s.precinct_number = p.police_precinct
 
-    FROM prepped s
+    LEFT JOIN dim_complaint_types ct
+        ON s.complaint_type = ct.complaint_type
+        AND s.descriptor IS NOT DISTINCT FROM ct.descriptor
 
-    -- Complaint type dimension
-    LEFT JOIN complaints c
-        ON s.complaint_type = c.complaint_type
-       AND s.descriptor IS NOT DISTINCT FROM c.descriptor
-
-    -- Location dimension: single equality comparison
-    LEFT JOIN locations l
+    -- Single equality comparison for location attributes
+    LEFT JOIN dim_locations l
         ON TO_JSON_STRING(STRUCT(
             s.location_type,
             s.incident_address,
@@ -144,28 +128,6 @@ fact_311 AS (
             l.borough
         ))
 
-    -- Agency dimension
-    LEFT JOIN agencies a
-        ON s.standardized_agency_name = a.agency_name
-
-    -- Precinct dimension
-    LEFT JOIN precincts p
-        ON s.borough = p.borough
-       AND s.precinct_number = p.police_precinct
-
-    -- Date dimension: created date
-    LEFT JOIN dates cd
-        ON DATE(s.created_date) = cd.full_date
-
-    -- Date dimension: closed date
-    LEFT JOIN dates cld
-        ON DATE(s.closed_date) = cld.full_date
-
-    -- Time dimension
-    LEFT JOIN times t
-        ON EXTRACT(HOUR FROM s.created_date) = t.hour
-
 )
 
-SELECT *
-FROM fact_311
+SELECT * FROM fact
